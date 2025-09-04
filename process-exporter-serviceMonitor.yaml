@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: process-monitor-servicemonitor
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: process-monitor
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: process-monitor
+  endpoints:
+  - port: http-metrics
+    path: /metrics
+    interval: 30s # 采集频率，例如每30秒一次

@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: process-monitor-daemonset
+  namespace: monitoring # 通常部署在监控命名空间
+  labels:
+    app.kubernetes.io/name: process-monitor
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: process-monitor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: process-monitor
+    spec:
+      hostPID: true # 必须开启，才能访问宿主机进程
+      containers:
+      - name: process-exporter
+        image: your-docker-registry/process-exporter:v1.0 # 替换为你的镜像
+        ports:
+        - containerPort: 8000
+          name: http-metrics
+        env:
+        - name: TARGET_ENV_KEY
+          value: "MY_APP_TYPE" # 替换为你想要匹配的环境变量名
+        - name: TARGET_ENV_VALUE
+          value: "backend" # 替换为你想要匹配的环境变量值
+        volumeMounts:
+        - name: proc
+          mountPath: /proc
+          readOnly: true
+      volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+          type: Directory
