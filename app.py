@@ -1,12 +1,13 @@
 import dataclasses
 import os
 import asyncio
-
+import signal
 import aiofiles
 from aiohttp import web
 import psutil
 from prometheus_client import generate_latest
-from prometheus_client.core import GaugeMetricFamily, CounterMetricFamily
+from prometheus_client.core import GaugeMetricFamily, CounterMetricFamily, REGISTRY
+from prometheus_client.registry import Collector
 
 
 # 您要寻找的特定环境变量，例如：MY_APP_TYPE=backend
@@ -23,9 +24,13 @@ class Process:
     name: str
 
 
-class ProcessMetricsCollector:
-    def __init__(self):
+class ProcessMetricsCollector(Collector):
+    def __init__(self, loop=None):
         self.process_cache = {}
+        self.loop = loop
+
+    def register_loop(self, loop):
+        self.loop = loop
 
     async def find_target_pids(self) -> dict[int, Process]:
         """同步方法：扫描所有进程，通过环境变量查找目标进程的 PID"""
@@ -36,6 +41,8 @@ class ProcessMetricsCollector:
                 if os.path.exists(env_file_path):
                     async with aiofiles.open(env_file_path, 'r', encoding='utf-8', errors='ignore') as f:
                         environ_str = await f.read()
+                        if not environ_str or not str(environ_str).strip():
+                            continue
                         sep = '\x00'
                         print(environ_str.split(sep))
                         monitor_enable1 = f'{EnvName.monitor_enable}=true'
@@ -79,7 +86,23 @@ class ProcessMetricsCollector:
         except (psutil.NoSuchProcess, Exception):
             return None
 
-    async def collect(self):
+    def collect(self):
+        """同步收集所有目标进程的指标"""
+        f = asyncio.run_coroutine_threadsafe(self.a_collect(), self.loop)
+        try:
+            return f.result(timeout=5)
+        except TimeoutError:
+            print("TimeoutError")
+            try:
+                f.cancel()
+            except Exception:
+                pass
+            return []
+        except Exception as e:
+            print("Exception")
+            return []
+
+    async def a_collect(self):
         """异步收集所有目标进程的指标"""
         pids = await self.find_target_pids()
 
@@ -153,21 +176,57 @@ collector = ProcessMetricsCollector()
 async def metrics_handler(request):
     """aiohttp 请求处理程序"""
     try:
-        registry = collector
-        output = generate_latest(registry)
+        REGISTRY.register(collector)
+        # output = generate_latest(registry)
+        output = await asyncio.to_thread(generate_latest, *[REGISTRY])
+
         return web.Response(text=output.decode(), content_type='text/plain; charset=utf-8')
     except Exception as e:
         return web.Response(text=f"Internal Server Error: {e}", status=500)
 
 
 async def main():
+    collector.register_loop(asyncio.get_running_loop())
+
     app = web.Application()
     app.router.add_get('/metrics', metrics_handler)
     runner = web.AppRunner(app)
+    site = None
+
+    # 定义信号处理函数
+    def handle_exit(sig, frame):
+        print(f"\nReceived signal {sig}, shutting down...")
+
+        # 异步清理资源
+        async def shutdown():
+            if site:
+                await site.stop()
+            await runner.cleanup()
+            # 停止所有异步任务
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            [t.cancel() for t in tasks]
+            await asyncio.gather(*tasks, return_exceptions=True)
+            asyncio.get_running_loop().stop()
+
+        # 创建新任务执行关闭流程
+        asyncio.create_task(shutdown())
+
+    # 注册信号处理器
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, handle_exit, sig, None)
+
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', 8000)
     await site.start()
     print("Async http server started on port 8000")
+
+    # 使用可取消的 future
+    future = asyncio.Future()
+    try:
+        await future
+    except asyncio.CancelledError:
+        print("Server shutdown complete")
 
 
 if __name__ == '__main__':
