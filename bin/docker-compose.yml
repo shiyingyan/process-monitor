@@ -1,0 +1,9 @@
+version: '3.8'
+
+services:
+  process-exporter:
+    image: ${REPOSITORY}/${PROJECT}/process-monitor:latest  # 使用预构建的镜像名称
+    # build: .  # 已移除构建指令
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

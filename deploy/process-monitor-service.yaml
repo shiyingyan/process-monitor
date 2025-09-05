@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: process-monitor-service
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: process-monitor
+spec:
+  selector:
+    app.kubernetes.io/name: process-monitor
+  ports:
+    - name: http-metrics
+      port: 8000
+      targetPort: 8000
+      nodePort: 30080  # 新增nodePort配置（可选，不指定则随机分配）
+  type: NodePort  # 修改为NodePort类型

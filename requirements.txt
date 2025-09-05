@@ -1,3 +1,4 @@
 psutil==5.9.0
 prometheus_client==0.22.1
 aiohttp== 3.12.15
+aiofiles==22.1.0
