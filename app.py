@@ -44,20 +44,22 @@ class ProcessMetricsCollector(Collector):
                         if not environ_str or not str(environ_str).strip():
                             continue
                         sep = '\x00'
-                        print(environ_str.split(sep))
-                        monitor_enable1 = f'{EnvName.monitor_enable}=true'
-                        monitor_enable2 = f'{EnvName.monitor_enable}=1'
-                        if monitor_enable1 in environ_str or monitor_enable2 in environ_str:
-                            envs = {}
-                            for item in environ_str.split(sep):
-                                if item and '=' in item:
+                        env_list = environ_str.split(sep)
+                        env_list = [item for item in env_list if item and '=' in item]
+                        if env_list:
+                            print(env_list)
+                            monitor_enable1 = f'{EnvName.monitor_enable}=true'
+                            monitor_enable2 = f'{EnvName.monitor_enable}=1'
+                            if monitor_enable1 in env_list or monitor_enable2 in env_list:
+                                envs = {}
+                                for item in env_list:
                                     n, v = item.split('=')
                                     envs[n] = v
 
-                            ns = envs.get(EnvName.app_ns)
-                            name = envs.get(EnvName.app_pod_name)
-                            if ns and name:
-                                pids[pid] = Process(pid, ns, name)
+                                ns = envs.get(EnvName.app_ns)
+                                name = envs.get(EnvName.app_pod_name)
+                                if ns and name:
+                                    pids[pid] = Process(pid, ns, name)
             except (IOError, PermissionError):
                 continue
         return pids
@@ -105,6 +107,9 @@ class ProcessMetricsCollector(Collector):
     async def a_collect(self):
         """异步收集所有目标进程的指标"""
         pids = await self.find_target_pids()
+        if not pids:
+            print('没有符合条件的进程')
+            return []
 
         # 使用 asyncio.gather 并发获取所有进程的统计数据
         tasks = [self.get_process_stats(psutil.Process(pid)) for pid in pids]
@@ -180,15 +185,31 @@ async def metrics_handler(request):
         # output = generate_latest(registry)
         output = await asyncio.to_thread(generate_latest, *[REGISTRY])
 
-        return web.Response(text=output.decode(), content_type='text/plain; charset=utf-8')
+        return web.Response(text=output.decode(), content_type='text/plain', charset='utf-8')
     except Exception as e:
         return web.Response(text=f"Internal Server Error: {e}", status=500)
+
+
+async def root_handler(request):
+    output = ('<html>'
+              '<head>'
+              '<meta charset="utf-8" />'
+              '<meta name="viewport" content="width=device-width, initial-scale=1.0" />'
+              '<title>Process Monitor</title>'
+              '</head>'
+              '<body>'
+              '<h1>Process Monitor</h1>'
+              'please visit <a href="/metrics">/metrics</a>'
+              '</body>'
+              '</html>')
+    return web.Response(text=output, content_type='text/html', charset='utf-8')
 
 
 async def main():
     collector.register_loop(asyncio.get_running_loop())
 
     app = web.Application()
+    app.router.add_get('/', root_handler)
     app.router.add_get('/metrics', metrics_handler)
     runner = web.AppRunner(app)
     site = None
