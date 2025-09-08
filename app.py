@@ -2,12 +2,19 @@ import dataclasses
 import os
 import asyncio
 import signal
+import time
+
 import aiofiles
 from aiohttp import web
 import psutil
 from prometheus_client import generate_latest
 from prometheus_client.core import GaugeMetricFamily, CounterMetricFamily, REGISTRY
-from prometheus_client.registry import Collector
+from prometheus_client.registry import Collector, CollectorRegistry
+from log import logger
+from concurrent.futures import ThreadPoolExecutor
+
+# 创建线程池
+executor = ThreadPoolExecutor(max_workers=10)
 
 
 # 您要寻找的特定环境变量，例如：MY_APP_TYPE=backend
@@ -32,37 +39,55 @@ class ProcessMetricsCollector(Collector):
     def register_loop(self, loop):
         self.loop = loop
 
+    def filter_pid(self, pid) -> tuple[str, str] or None:
+        try:
+            env_file_path = f"/proc/{pid}/environ"
+            if not os.path.exists(env_file_path):
+                return None
+
+            with open(env_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                environ_str = f.read()
+                if not environ_str or not str(environ_str).strip():
+                    return None
+                sep = '\x00'
+                env_list = environ_str.split(sep)
+                env_list = [item for item in env_list if item and '=' in item]
+                if not env_list:
+                    return None
+
+                monitor_enable1 = f'{EnvName.monitor_enable}=true'
+                monitor_enable2 = f'{EnvName.monitor_enable}=1'
+                if monitor_enable1 not in env_list and monitor_enable2 not in env_list:
+                    return None
+
+                envs = {}
+                for item in env_list:
+                    n, v = item.split('=')
+                    envs[n] = v
+
+                ns = envs.get(EnvName.app_ns)
+                name = envs.get(EnvName.app_pod_name)
+                if ns and name:
+                    return (ns, name)
+        except (IOError, PermissionError):
+            return None
+
+
     async def find_target_pids(self) -> dict[int, Process]:
         """同步方法：扫描所有进程，通过环境变量查找目标进程的 PID"""
+
         pids = {}
         for pid in psutil.pids():
-            try:
-                env_file_path = f"/proc/{pid}/environ"
-                if os.path.exists(env_file_path):
-                    async with aiofiles.open(env_file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        environ_str = await f.read()
-                        if not environ_str or not str(environ_str).strip():
-                            continue
-                        sep = '\x00'
-                        env_list = environ_str.split(sep)
-                        env_list = [item for item in env_list if item and '=' in item]
-                        if env_list:
-                            print(env_list)
-                            monitor_enable1 = f'{EnvName.monitor_enable}=true'
-                            monitor_enable2 = f'{EnvName.monitor_enable}=1'
-                            if monitor_enable1 in env_list or monitor_enable2 in env_list:
-                                envs = {}
-                                for item in env_list:
-                                    n, v = item.split('=')
-                                    envs[n] = v
-
-                                ns = envs.get(EnvName.app_ns)
-                                name = envs.get(EnvName.app_pod_name)
-                                if ns and name:
-                                    pids[pid] = Process(pid, ns, name)
-            except (IOError, PermissionError):
+            ns_name_tuple = await asyncio.to_thread(self.filter_pid,pid)
+            if not ns_name_tuple:
                 continue
+            ns, name = ns_name_tuple
+            pids[pid] = Process(pid, ns, name)
+
+        if pids:
+            await asyncio.to_thread(logger.debug, f'find_target_pids: {pids}')
         return pids
+
 
     async def get_process_stats(self, p):
         """异步获取单个进程的资源使用情况"""
@@ -88,27 +113,31 @@ class ProcessMetricsCollector(Collector):
         except (psutil.NoSuchProcess, Exception):
             return None
 
+
     def collect(self):
         """同步收集所有目标进程的指标"""
         f = asyncio.run_coroutine_threadsafe(self.a_collect(), self.loop)
         try:
             return f.result(timeout=5)
         except TimeoutError:
-            print("TimeoutError")
+            logger.exception('TimeoutError')
             try:
                 f.cancel()
             except Exception:
                 pass
             return []
         except Exception as e:
-            print("Exception")
+            logger.exception("Exception")
             return []
+
 
     async def a_collect(self):
         """异步收集所有目标进程的指标"""
+        st = time.time_ns()
         pids = await self.find_target_pids()
+        logger.debug(f'find_target_pids cost:{(time.time_ns() - st) / 1000000} ms')
         if not pids:
-            print('没有符合条件的进程')
+            await asyncio.to_thread(logger.info, '没有符合条件的进程')
             return []
 
         # 使用 asyncio.gather 并发获取所有进程的统计数据
@@ -146,6 +175,7 @@ class ProcessMetricsCollector(Collector):
         # 生成并返回 Prometheus 指标列表
         return [cpu_percent, mem_rss_bytes, mem_percent, disk_read_count, disk_write_count]
 
+
     async def gpu_mem(self, pid) -> str:
         # cmd = f'''nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | grep -w {pid} | cut -d, -f2'''
         """
@@ -175,19 +205,28 @@ class ProcessMetricsCollector(Collector):
         return "-1"  # 如果没有匹配的 PID，返回 0
 
 
-collector = ProcessMetricsCollector()
+# __registry = CollectorRegistry(auto_describe=False)
+__registry = REGISTRY
+__registry._auto_describe = False
+__collector = ProcessMetricsCollector()
 
 
 async def metrics_handler(request):
     """aiohttp 请求处理程序"""
+    st = time.time()
     try:
-        REGISTRY.register(collector)
+        __registry.register(__collector)
+        # await asyncio.to_thread(logger.debug, *[__registry._collector_to_names])
+
         # output = generate_latest(registry)
-        output = await asyncio.to_thread(generate_latest, *[REGISTRY])
+        output = await asyncio.to_thread(generate_latest, *[__registry])
 
         return web.Response(text=output.decode(), content_type='text/plain', charset='utf-8')
     except Exception as e:
         return web.Response(text=f"Internal Server Error: {e}", status=500)
+    finally:
+        __registry.unregister(__collector)
+        await asyncio.to_thread(logger.info, f'metrics_handler cost:{time.time() - st}s')
 
 
 async def root_handler(request):
@@ -206,7 +245,7 @@ async def root_handler(request):
 
 
 async def main():
-    collector.register_loop(asyncio.get_running_loop())
+    __collector.register_loop(asyncio.get_running_loop())
 
     app = web.Application()
     app.router.add_get('/', root_handler)
@@ -216,7 +255,7 @@ async def main():
 
     # 定义信号处理函数
     def handle_exit(sig, frame):
-        print(f"\nReceived signal {sig}, shutting down...")
+        logger.info(f"\nReceived signal {sig}, shutting down...")
 
         # 异步清理资源
         async def shutdown():
@@ -240,14 +279,14 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, '0.0.0.0', 8000)
     await site.start()
-    print("Async http server started on port 8000")
+    await asyncio.to_thread(logger.info, "Async http server started on port 8000")
 
     # 使用可取消的 future
     future = asyncio.Future()
     try:
         await future
     except asyncio.CancelledError:
-        print("Server shutdown complete")
+        await asyncio.to_thread(logger.info, "Server shutdown complete")
 
 
 if __name__ == '__main__':
