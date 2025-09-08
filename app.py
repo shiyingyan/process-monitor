@@ -10,8 +10,9 @@ from aiohttp import web
 from prometheus_client import generate_latest
 from prometheus_client.core import GaugeMetricFamily, CounterMetricFamily, REGISTRY
 from prometheus_client.registry import Collector
-
+import context
 from log import logger
+
 
 # 创建线程池
 # executor = ThreadPoolExecutor(max_workers=10)
@@ -20,8 +21,12 @@ from log import logger
 # 您要寻找的特定环境变量，例如：MY_APP_TYPE=backend
 class EnvName:
     monitor_enable = 'MONITOR_ENABLE'
-    app_ns = 'APP_NS'
-    app_pod_name = 'APP_POD_NAME'
+    if context.on_k8s:
+        app_ns = 'APP_NS'
+        app_pod_name = 'APP_POD_NAME'
+    else:
+        app_ns = 'KUBERNETES_PORT'
+        app_pod_name = 'KUBERNETES_SERVICE_PORT'
 
 
 @dataclasses.dataclass
@@ -55,14 +60,23 @@ class ProcessMetricsCollector(Collector):
                 if not env_list:
                     return None
 
-                monitor_enable1 = f'{EnvName.monitor_enable}=true'
-                monitor_enable2 = f'{EnvName.monitor_enable}=1'
-                if monitor_enable1 not in env_list and monitor_enable2 not in env_list:
-                    return None
+                if context.debug:
+                    logger.debug(f'pid={pid}, env_list={env_list}')
+
+                if context.on_k8s:
+                    monitor_enable1 = f'{EnvName.monitor_enable}=true'
+                    monitor_enable2 = f'{EnvName.monitor_enable}=1'
+                    if monitor_enable1 not in env_list and monitor_enable2 not in env_list:
+                        return None
 
                 envs = {}
                 for item in env_list:
-                    n, v = item.split('=')
+                    nv_t = item.split('=')
+                    if len(nv_t) == 2:
+                        n, v = nv_t
+                    else:
+                        n = nv_t[0]
+                        v = '='.join(nv_t[1:])
                     envs[n] = v
 
                 ns = envs.get(EnvName.app_ns)
@@ -72,13 +86,12 @@ class ProcessMetricsCollector(Collector):
         except (IOError, PermissionError):
             return None
 
-
     async def find_target_pids(self) -> dict[int, Process]:
         """同步方法：扫描所有进程，通过环境变量查找目标进程的 PID"""
 
         pids = {}
         for pid in psutil.pids():
-            ns_name_tuple = await asyncio.to_thread(self.filter_pid,pid)
+            ns_name_tuple = await asyncio.to_thread(self.filter_pid, pid)
             if not ns_name_tuple:
                 continue
             ns, name = ns_name_tuple
@@ -87,7 +100,6 @@ class ProcessMetricsCollector(Collector):
         if pids:
             await asyncio.to_thread(logger.debug, f'find_target_pids: {pids}')
         return pids
-
 
     async def get_process_stats(self, p):
         """异步获取单个进程的资源使用情况"""
@@ -100,7 +112,7 @@ class ProcessMetricsCollector(Collector):
             mem_info = await asyncio.to_thread(p.memory_info)
             mem_percent = await asyncio.to_thread(p.memory_percent)
             io_counters = await asyncio.to_thread(p.io_counters)
-            gpu_mem_used = await asyncio.to_thread(self.gpu_mem, p.pid)
+            gpu_mem_used = await self.gpu_mem(p.pid)
 
             return {
                 'cpu_percent': cpu_percent,
@@ -113,12 +125,12 @@ class ProcessMetricsCollector(Collector):
         except (psutil.NoSuchProcess, Exception):
             return None
 
-
     def collect(self):
         """同步收集所有目标进程的指标"""
         f = asyncio.run_coroutine_threadsafe(self.a_collect(), self.loop)
         try:
-            return f.result(timeout=5)
+            r = f.result(timeout=5)
+            return r
         except TimeoutError:
             logger.exception('TimeoutError')
             try:
@@ -129,7 +141,6 @@ class ProcessMetricsCollector(Collector):
         except Exception as e:
             logger.exception("Exception")
             return []
-
 
     async def a_collect(self):
         """异步收集所有目标进程的指标"""
@@ -170,39 +181,45 @@ class ProcessMetricsCollector(Collector):
                 mem_percent.add_metric([pid_str, ns, name], stats['mem_percent'])
                 disk_read_count.add_metric([pid_str, ns, name], stats['disk_read_count'])
                 disk_write_count.add_metric([pid_str, ns, name], stats['disk_write_count'])
-                gpu_mem_gauge.add_metric([pid_str, ns, name], int(stats['gpu_mem_used']))
+                gpu_mem_gauge.add_metric([pid_str, ns, name], stats['gpu_mem_used'])
 
         # 生成并返回 Prometheus 指标列表
-        return [cpu_percent, mem_rss_bytes, mem_percent, disk_read_count, disk_write_count]
+        return [cpu_percent, mem_rss_bytes, mem_percent, disk_read_count, disk_write_count, gpu_mem_gauge]
 
+    async def gpu_mem(self, pid) -> int:
+        try:
+            # cmd = f'''nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | grep -w {pid} | cut -d, -f2'''
+            """
+            使用 asyncio 执行 nvidia-smi 命令，避免 Shell 注入风险
+            """
+            # 构造命令（不使用 Shell 管道，改用 Python 处理）
+            proc = await asyncio.create_subprocess_exec(
+                "nvidia-smi",
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
 
-    async def gpu_mem(self, pid) -> str:
-        # cmd = f'''nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | grep -w {pid} | cut -d, -f2'''
-        """
-        使用 asyncio 执行 nvidia-smi 命令，避免 Shell 注入风险
-        """
-        # 构造命令（不使用 Shell 管道，改用 Python 处理）
-        proc = await asyncio.create_subprocess_exec(
-            "nvidia-smi",
-            "--query-compute-apps=pid,used_memory",
-            "--format=csv,noheader,nounits",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
+            stdout, stderr = await proc.communicate()
 
-        stdout, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                return -1
 
-        if proc.returncode != 0:
-            return "-1"
-
-        # 在 Python 中处理输出（替代 grep + cut）
-        output = stdout.decode()
-        for line in output.splitlines():
-            parts = line.split(", ")
-            if len(parts) == 2 and parts[0] == str(pid):
-                return parts[1]  # 返回显存占用
-
-        return "-1"  # 如果没有匹配的 PID，返回 0
+            # 在 Python 中处理输出（替代 grep + cut）
+            output = stdout.decode()
+            for line in output.splitlines():
+                parts = line.split(", ")
+                if len(parts) == 2 and parts[0] == str(pid):
+                    return parts[1]  # 返回显存占用
+            return -1  # 如果没有匹配的 PID，返回 0
+        except FileNotFoundError as fe:
+            if fe.filename == 'nvidia-smi':
+                logger.warning(f'nvidia-smi not found when getting gpu mem used for pid:{pid}')
+                return -1
+        except Exception as e:
+            logger.exception("Exception")
+            return -1  # 如果没有匹配的 PID，返回 0
 
 
 # __registry = CollectorRegistry(auto_describe=False)
