@@ -1,20 +1,20 @@
+import asyncio
 import dataclasses
 import os
-import asyncio
 import signal
 import time
+# from concurrent.futures import ThreadPoolExecutor
 
-import aiofiles
-from aiohttp import web
 import psutil
+from aiohttp import web
 from prometheus_client import generate_latest
 from prometheus_client.core import GaugeMetricFamily, CounterMetricFamily, REGISTRY
-from prometheus_client.registry import Collector, CollectorRegistry
+from prometheus_client.registry import Collector
+
 from log import logger
-from concurrent.futures import ThreadPoolExecutor
 
 # 创建线程池
-executor = ThreadPoolExecutor(max_workers=10)
+# executor = ThreadPoolExecutor(max_workers=10)
 
 
 # 您要寻找的特定环境变量，例如：MY_APP_TYPE=backend
