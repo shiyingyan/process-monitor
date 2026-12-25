@@ -1,6 +1,7 @@
 #!/bin/sh
 
-repository=harbor.newerabc.com:8443
+# 修改为公司自己的harbor仓库地址
+repository=***
 
 project=$1
 if [ -z "$project" ]; then
