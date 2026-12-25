@@ -1,6 +1,5 @@
 # 使用轻量级 Python 镜像
-# FROM python:3.12-slim
-FROM harbor.newerabc.com:8443/library/python:3.12-slim
+FROM python:3.12-slim
 
 # 设置工作目录
 WORKDIR /app
