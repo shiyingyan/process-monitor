@@ -8,7 +8,7 @@ if "%project%"=="" (
 
 echo project: %project%
 
-set repository=harbor.newerabc.com:8443
+set repository=***
 
 docker build -t %repository%/%project%/process-monitor:latest . && docker push %repository%/%project%/process-monitor:latest
 
